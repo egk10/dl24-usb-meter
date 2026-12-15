@@ -336,43 +336,54 @@ document.addEventListener('DOMContentLoaded', async () => {
     state.meter.onStartCallback = state.start.bind(state);
 
     // init graph
+    initServerSave();
     initPlot();
     window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyGraphTheme);
 });
 
 
-function Save() {
+const csvColumns: Array<string> = ["time", "voltage", "current", "power", "resistance", "capacity", "energy", "data1", "data2", "temp", "duration",];
+
+// Same rows the local Save button downloads. Null when there is no sample yet.
+function buildCsv(): string | null {
     if (!state.last) {
-        // no data
-        showError("No data yet");
-        return;
+        return null;
     }
-    const csv_columns: Array<string> = ["time", "voltage", "current", "power", "resistance", "capacity", "energy", "data1", "data2", "temp", "duration",];
-    const filename: string = "data.csv";
 
     var headers: Array<string> = [];
-
-    let csvContent = "data:text/csv;charset=utf-8,";
+    let csv = "";
 
     // write header
-    for (var i = 0; i < csv_columns.length; i++) {
-        if (state.last[csv_columns[i]]) {
-            headers.push(csv_columns[i]);
+    for (var i = 0; i < csvColumns.length; i++) {
+        if (state.last[csvColumns[i]]) {
+            headers.push(csvColumns[i]);
         }
     }
-    csvContent += headers.join(",") + "\r\n";
+    csv += headers.join(",") + "\r\n";
 
     // write data
     state.data.history.forEach(function (p) {
         for (const i in headers) {
             var h = headers[i];
             console.log("cav add: ", h, p[h], p);
-            csvContent += p[h] + ",";
+            csv += p[h] + ",";
         }
-        csvContent += "\r\n";
+        csv += "\r\n";
     });
 
-    console.log("all csv", csvContent);
+    console.log("all csv", csv);
+    return csv;
+}
+
+function Save() {
+    const csv = buildCsv();
+    if (csv == null) {
+        // no data
+        showError("No data yet");
+        return;
+    }
+    const filename: string = "data.csv";
+    const csvContent = "data:text/csv;charset=utf-8," + csv;
 
     var encodedUri = encodeURI(csvContent);
     var link = document.createElement("a");
@@ -382,4 +393,119 @@ function Save() {
 
     link.click(); // This will download the data file named filename.
     link.remove();
+}
+
+const AUTOSAVE_STORAGE_KEY = "dl24-autosave";
+const SESSION_STORAGE_KEY = "dl24-session";
+const SESSION_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
+let uploadInFlight = false;
+
+function newBrowserSessionId(): string {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+        return crypto.randomUUID();
+    }
+    return "s" + Date.now().toString(16) + Math.random().toString(16).slice(2, 10);
+}
+
+// One id per tab, so auto-save overwrites a single file on the server.
+function browserSessionId(): string {
+    try {
+        const saved = sessionStorage.getItem(SESSION_STORAGE_KEY);
+        if (saved && SESSION_ID_RE.test(saved)) {
+            return saved;
+        }
+        const created = newBrowserSessionId();
+        sessionStorage.setItem(SESSION_STORAGE_KEY, created);
+        return created;
+    } catch (e) {
+        console.error("session id", e);
+        return newBrowserSessionId();
+    }
+}
+
+function autosaveEnabled(): boolean {
+    try {
+        return localStorage.getItem(AUTOSAVE_STORAGE_KEY) === "1";
+    } catch (e) {
+        console.error("autosave read", e);
+        return false;
+    }
+}
+
+function setAutosaveEnabled(on: boolean): void {
+    try {
+        localStorage.setItem(AUTOSAVE_STORAGE_KEY, on ? "1" : "0");
+    } catch (e) {
+        console.error("autosave write", e);
+    }
+}
+
+function setSaveStatus(message: string): void {
+    const elem = document.getElementById("saveStatus");
+    if (elem) {
+        elem.textContent = message;
+    }
+}
+
+async function uploadCsv(fromAuto: boolean): Promise<void> {
+    if (uploadInFlight) {
+        return;
+    }
+    const csv = buildCsv();
+    if (csv == null) {
+        if (!fromAuto) {
+            showError("No data yet");
+        }
+        return;
+    }
+    uploadInFlight = true;
+    try {
+        const res = await fetch("/api/upload", {
+            method: "POST",
+            headers: {
+                "Content-Type": "text/csv; charset=utf-8",
+                "X-Session": browserSessionId(),
+            },
+            body: csv,
+        });
+        let payload: { ok?: boolean; file?: string } = {};
+        try {
+            payload = await res.json();
+        } catch (e) {
+            payload = {};
+        }
+        if (!res.ok || !payload.ok || !payload.file) {
+            throw new Error("upload failed");
+        }
+        setSaveStatus("Salvo no servidor: " + payload.file);
+    } catch (e) {
+        console.error("upload", e);
+        setSaveStatus("Não foi possível salvar no servidor.");
+    } finally {
+        uploadInFlight = false;
+    }
+}
+
+function SaveServer(): void {
+    void uploadCsv(false);
+}
+
+function initServerSave(): void {
+    const box = document.getElementById("autosave") as HTMLInputElement | null;
+    if (box) {
+        box.checked = autosaveEnabled();
+        box.addEventListener("change", () => {
+            setAutosaveEnabled(box.checked);
+        });
+    }
+    window.setInterval(() => {
+        const input = document.getElementById("autosave") as HTMLInputElement | null;
+        if (!input || !input.checked) {
+            return;
+        }
+        if (!state.last) {
+            return;
+        }
+        void uploadCsv(true);
+    }, 60000);
 }
