@@ -2,11 +2,14 @@
 """Serve public/ and store CSV uploads from the DL24 meter page.
 
 The client never chooses the filename. A valid X-Session header keeps one
-file per browser session; without it, each POST gets a new timestamped name.
+file per browser session (uploads are merged into it); without it, each POST
+gets a new timestamped name.
 """
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import os
 import re
@@ -98,17 +101,64 @@ def _atomic_write(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
+def _parse_csv(data: bytes) -> tuple[list[str], list[dict[str, str]]] | None:
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None
+    reader = csv.reader(io.StringIO(text, newline=""))
+    header = next(reader, None)
+    if not header:
+        return None
+    # The page ends each row with a comma, so rows may carry one extra empty field.
+    rows = [dict(zip(header, row)) for row in reader if any(row)]
+    return header, rows
+
+
+def _merge_csv(old: bytes, new: bytes) -> bytes:
+    """Union of rows keyed by the first column (time); the new upload wins.
+
+    Output is newest first: the new rows, then older rows the page no longer holds.
+    Rows with the same time inside one upload are all kept (time has 1 s resolution).
+    """
+    old_csv, new_csv = _parse_csv(old), _parse_csv(new)
+    if old_csv is None or new_csv is None:
+        return new
+    old_header, old_rows = old_csv
+    new_header, new_rows = new_csv
+    key = new_header[0]
+    if old_header[0] != key:
+        return new
+    header = new_header + [h for h in old_header if h not in new_header]
+    seen = {row.get(key) for row in new_rows}
+    rows = new_rows + [row for row in old_rows if row.get(old_header[0]) not in seen]
+    out = io.StringIO(newline="")
+    writer = csv.writer(out, lineterminator="\r\n")
+    writer.writerow(header)
+    for row in rows:
+        writer.writerow([row.get(h, "") for h in header])
+    return out.getvalue().encode("utf-8")
+
+
 def store_csv(data: bytes, session: str | None) -> str:
-    """Write CSV bytes. session, when set, overwrites that session's file."""
+    """Write CSV bytes. session, when set, merges into that session's file."""
     with _lock:
+        existing: bytes | None = None
         if session:
             name = _sessions.get(session)
             if name is None or not NAME_RE.fullmatch(name):
                 name = _fresh_name()
                 _sessions[session] = name
                 _save_sessions()
+            else:
+                try:
+                    existing = (DATA_DIR / name).read_bytes()
+                except OSError:
+                    existing = None
         else:
             name = _fresh_name()
+        if existing:
+            data = _merge_csv(existing, data)
         _atomic_write(DATA_DIR / name, data)
         return name
 
