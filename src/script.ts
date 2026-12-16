@@ -249,6 +249,12 @@ function Reset() {
     state.meter.reset();
     state.reset();
     initPlot();
+    // New test, new server file: otherwise the next upload overwrites the previous one.
+    try {
+        sessionStorage.setItem(SESSION_STORAGE_KEY, newBrowserSessionId());
+    } catch (e) {
+        console.error("session id", e);
+    }
 }
 
 // Graph series. `color` names the CSS variable that also colors the matching
@@ -355,7 +361,7 @@ function buildCsv(): string | null {
 
     // write header
     for (var i = 0; i < csvColumns.length; i++) {
-        if (state.last[csvColumns[i]]) {
+        if (state.last[csvColumns[i]] != null) {
             headers.push(csvColumns[i]);
         }
     }
